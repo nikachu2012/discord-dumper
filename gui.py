@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import discord_dumper as dd
+import live
 from render import CHANNEL_ICONS, avatar_url, display_name, dm_label, read_json
 
 ADMINISTRATOR = 1 << 3
@@ -79,8 +80,21 @@ def saved_states(parent: Path) -> dict[str, dict[str, Any]]:
                 "count": st.get("count"),
                 "updated_at": st.get("updated_at"),
                 "threads": threads,
+                "files_missing": st.get("files_missing"),
             }
     return out
+
+
+def saved_selection(out: Path) -> dict[str, Any]:
+    """保存済みのチャンネル / DM の ID (GUI で最初から選択しておく分)。"""
+    guilds: dict[str, list[str]] = {}
+    gdir = out / "guilds"
+    if gdir.is_dir():
+        for g in gdir.iterdir():
+            m = re.search(r"_(\d+)$", g.name)
+            if m and g.is_dir() and (ids := list(saved_states(g))):
+                guilds[m[1]] = ids
+    return {"guilds": guilds, "dms": list(saved_states(out / "dms"))}
 
 
 def find_dir(parent: Path, entity_id: str) -> Path | None:
@@ -121,6 +135,7 @@ class App:
         self.api: dd.DiscordApi | None = None
         self.me: dict[str, Any] | None = None
         self.job: Job | None = None
+        self.live: live.LiveRecorder | None = None
         self.hosts: set[str] = set()
         self._lock = threading.Lock()
         self._guilds: list[dict[str, Any]] | None = None
@@ -142,6 +157,7 @@ class App:
             self._guilds, self._channels, self._roles = None, {}, {}
 
     def logout(self) -> None:
+        self.stop_live()
         with self._lock:
             self.api = self.me = None
             self._guilds, self._channels, self._roles = None, {}, {}
@@ -271,47 +287,56 @@ class App:
 
     # ---- jobs
 
-    def start_job(self, payload: dict[str, Any]) -> None:
-        api = self.require_api()
-        if self.job and self.job.running:
-            raise ValueError("すでに実行中です")
-        opts = payload.get("options", {})
-        guilds = {gid: set(cids) for gid, cids in (payload.get("guilds") or {}).items() if cids}
-        dms = set(payload.get("dms") or [])
-        saved = bool(payload.get("saved"))
-        if not saved and not guilds and not dms:
-            raise ValueError("チャンネルが選択されていません")
+    def _options(self, opts: dict[str, Any]) -> dict[str, Any]:
+        """画面下のオプションを Dumper / LiveRecorder の引数にする。"""
         formats = {f for f in opts.get("formats", dd.FORMATS) if f in dd.FORMATS}
         if not formats:
             raise ValueError("出力形式を 1 つ以上選んでください")
         self.set_out(opts.get("out"))
-
         refresh_from = None
         if opts.get("full"):
             refresh_from = 0
         elif float(opts.get("refresh_days") or 0) > 0:
             since = datetime.now().astimezone() - timedelta(days=float(opts["refresh_days"]))
             refresh_from = dd.date_to_snowflake(since)
+        return {
+            "attachments": bool(opts.get("attachments", True)),
+            "refresh_from": refresh_from,
+            "threads": bool(opts.get("threads", True)),
+            "formats": formats,
+        }
+
+    @staticmethod
+    def _selection(payload: dict[str, Any]) -> tuple[dict[str, set[str]], set[str]]:
+        guilds = {gid: set(cids) for gid, cids in (payload.get("guilds") or {}).items() if cids}
+        return guilds, set(payload.get("dms") or [])
+
+    def start_job(self, payload: dict[str, Any]) -> None:
+        api = self.require_api()
+        if self.job and self.job.running:
+            raise ValueError("すでに実行中です")
+        guilds, dms = self._selection(payload)
+        saved = bool(payload.get("saved"))
+        if not saved and not guilds and not dms:
+            raise ValueError("チャンネルが選択されていません")
+        kwargs = self._options(payload.get("options", {}))
 
         job = Job()
-        dumper = dd.Dumper(
-            api,
-            self.out,
-            attachments=bool(opts.get("attachments")),
-            refresh_from=refresh_from,
-            threads=bool(opts.get("threads", True)),
-            formats=formats,
-            stop=job.stop,
-        )
+        dumper = dd.Dumper(api, self.out, stop=job.stop, **kwargs)
 
         def run() -> None:
-            dd.log_hook = job.log
+            dd.set_thread_log_hook(job.log)
             try:
                 try:
                     if saved:
                         dumper.dump_saved()
                     for gid, cids in guilds.items():
-                        dumper.dump_guild(gid, cids)
+                        try:
+                            dumper.dump_guild(gid, cids)
+                        except dd.ApiError as e:
+                            if e.status not in dd.SKIPPABLE_STATUS:
+                                raise
+                            dd.log(f"サーバー {gid} を取得できないためスキップ: {e}")
                     if dms:
                         dumper.dump_dms(dms)
                 finally:
@@ -325,10 +350,32 @@ class App:
                 dd.log(f"エラー: {e}")
             finally:
                 job.running = False
-                dd.log_hook = None
+                dd.set_thread_log_hook(None)
 
         self.job = job
         threading.Thread(target=run, daemon=True).start()
+
+    # ---- live
+
+    def start_live(self, payload: dict[str, Any]) -> None:
+        api = self.require_api()
+        if self.live and self.live.running:
+            raise ValueError("ライブ保存はすでに動いています")
+        guilds, dms = self._selection(payload)
+        if not guilds and not dms:
+            raise ValueError("チャンネルが選択されていません")
+        rec = live.LiveRecorder(api, self.out, selection=(guilds, dms), **self._options(payload.get("options", {})))
+        rec.start()
+        self.live = rec
+
+    def stop_live(self) -> None:
+        if self.live and self.live.running:
+            self.live.stop()
+
+    def live_status(self, since: int) -> dict[str, Any]:
+        if not self.live:
+            return {"exists": False}
+        return {"exists": True, **self.live.status(since)}
 
     def job_status(self, since: int) -> dict[str, Any]:
         job = self.job
@@ -433,7 +480,12 @@ class Handler(BaseHTTPRequestHandler):
                          "avatar": avatar_url(app.me)} if app.me else None,
                 "out": str(app.out),
                 "job": bool(app.job and app.job.running),
+                "live": bool(app.live and app.live.running),
             })
+        if u.path == "/api/saved":
+            return self._json(saved_selection(app.out))
+        if u.path == "/api/live":
+            return self._json(app.live_status(int(q.get("since", 0))))
         if u.path == "/api/guilds":
             return self._run(lambda: self._json(app.guilds(refresh)))
         if m := re.fullmatch(r"/api/guilds/(\d+)/channels", u.path):
@@ -474,6 +526,15 @@ class Handler(BaseHTTPRequestHandler):
             if app.job:
                 app.job.stop.set()
             return self._json({"ok": True})
+        if u.path == "/api/live/start":
+            def start_live() -> None:
+                app.start_live(self._body())
+                self._json({"ok": True})
+            return self._run(start_live)
+        if u.path == "/api/live/stop":
+            if app.live:
+                app.live.stop_event.set()  # 終了処理は裏で進む (状態は /api/live で見る)
+            return self._json({"ok": True})
         self._text(404, "not found")
 
 
@@ -494,6 +555,9 @@ def serve(out: Path, token: str | None, bot: bool, delay: float, port: int, open
     finally:
         if app.job:
             app.job.stop.set()
+        if app.live and app.live.running:
+            print("ライブ保存を停止しています…", flush=True)
+            app.live.stop()
         server.server_close()
 
 
@@ -522,7 +586,7 @@ input[type=checkbox]{accent-color:var(--accent);width:16px;height:16px;margin:0}
 [hidden]{display:none!important}
 .app{display:grid;grid-template-rows:auto minmax(0,1fr) auto;grid-template-columns:minmax(0,1fr);height:100vh}
 .top{display:flex;align-items:center;gap:10px;padding:8px 16px;border-bottom:1px solid var(--line);background:var(--bg2)}
-.top .me{display:flex;align-items:center;gap:6px;margin-left:auto;color:var(--muted)}.top .me img{width:24px;height:24px;border-radius:50%}
+.top .grow{flex:1}.top .me{display:flex;align-items:center;gap:6px;color:var(--muted)}.top .me img{width:24px;height:24px;border-radius:50%}
 .layout{display:grid;grid-template-columns:260px minmax(0,1fr);min-height:0}
 .side{background:var(--bg2);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
 .side input{margin:10px;width:calc(100% - 20px)}
@@ -567,6 +631,11 @@ input[type=checkbox]{accent-color:var(--accent);width:16px;height:16px;margin:0}
 @keyframes spin{to{transform:rotate(360deg)}}
 pre.log{background:var(--bg3);border-radius:6px;padding:10px;margin:0;height:360px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all}
 .jobactions{display:flex;gap:8px;justify-content:flex-end}
+.livechip{display:flex;align-items:center;gap:6px;border-radius:12px;padding:3px 10px;font-size:12px;background:var(--bg3);color:var(--fg);max-width:50vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.livedot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none;align-self:center}
+.livedot.on{background:var(--ok);animation:pulse 2s ease-in-out infinite}.livedot.warn{background:#f0b232}.livedot.err{background:var(--err)}
+@keyframes pulse{50%{opacity:.35}}
+.livestats{color:var(--muted);font-size:13px}.hint{color:var(--muted);font-size:12px;margin:0}
 .toast{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);background:var(--err);color:#fff;padding:8px 14px;border-radius:6px;box-shadow:var(--shadow);z-index:20}
 @media (max-width:700px){
  .layout{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
@@ -594,6 +663,8 @@ pre.log{background:var(--bg3);border-radius:6px;padding:10px;margin:0;height:360
 <div id="app" class="app" hidden>
   <header class="top">
     <b>Discord Dumper</b>
+    <span class="grow"></span>
+    <button id="liveChip" class="livechip" hidden title="ライブ保存のログを表示"><span id="chipDot" class="livedot"></span><span id="chipText"></span></button>
     <span class="me"><img id="meAvatar" alt=""><span id="meName"></span></span>
     <button id="logout" class="ghost">ログアウト</button>
   </header>
@@ -616,7 +687,7 @@ pre.log{background:var(--bg3);border-radius:6px;padding:10px;margin:0;height:360
   <footer class="bar">
     <div class="opts">
       <label><input type="checkbox" id="optThreads" checked> スレッド</label>
-      <label><input type="checkbox" id="optAttach"> 添付ファイル</label>
+      <label title="新しいメッセージの添付に加えて、これまで落としていなかった添付ファイル (保存残し) も取得します"><input type="checkbox" id="optAttach" checked> 添付ファイル</label>
       <label><input type="checkbox" id="optHtml" checked> HTML</label>
       <label><input type="checkbox" id="optTxt" checked> txt</label>
       <label title="直近 N 日分を取り直して編集・削除・リアクションを反映">再取得 <input type="number" id="optRefresh" min="0" step="1" value="0" style="width:4.5em"> 日</label>
@@ -628,6 +699,7 @@ pre.log{background:var(--bg3);border-radius:6px;padding:10px;margin:0;height:360
       <button id="clearAll" class="ghost">全解除</button>
       <button class="ghost openResult">結果を開く</button>
       <button id="updateSaved" title="保存済みのチャンネル / スレッド / DM をまとめて差分更新 (選択内容は使いません)">保存済みをすべて更新</button>
+      <button id="liveBtn" disabled title="選択中のチャンネル / DM (と配下のスレッド) を WebSocket で受信してリアルタイムに保存します。開始時に保存残しも取得します">ライブ保存</button>
       <button id="start" class="primary" disabled>ダンプ開始</button>
     </div>
   </footer>
@@ -641,6 +713,19 @@ pre.log{background:var(--bg3);border-radius:6px;padding:10px;margin:0;height:360
       <button id="cancel">中止</button>
       <button id="jobView" class="primary openResult" hidden>結果を開く</button>
       <button id="jobClose" hidden>閉じる</button>
+    </div>
+  </div>
+</div>
+
+<div id="live" class="overlay" hidden>
+  <div class="card jobcard">
+    <div class="jobhead"><span id="liveDot" class="livedot"></span><b id="liveStatus">ライブ保存</b><span id="liveDetail"></span></div>
+    <div id="liveStats" class="livestats"></div>
+    <pre id="liveLog" class="log"></pre>
+    <p class="hint">閉じても裏で保存を続けます。停止するまで、選択中のチャンネルの新しいメッセージ・編集・削除・リアクションを保存します。</p>
+    <div class="jobactions">
+      <button id="liveStop">停止</button>
+      <button id="liveClose" class="primary">閉じる</button>
     </div>
   </div>
 </div>
@@ -675,32 +760,56 @@ const sel = {
   dms: new Set(saved.dms || []),
 };
 const names = store.get('names', {});  // id -> 表示名 (未読み込みサーバーの集計表示用)
+// 保存済みのチャンネルは最初から選択しておく。自分で外したものだけ覚えておき、勝手に選び直さない
+const desel = new Set(store.get('deselected', []));
+let savedIds = new Set();
+const liveState = {since: 0, polling: false, running: false};  // ライブ保存の状態
 function selSet(key) { return key === 'dms' ? sel.dms : (sel.guilds[key] ||= new Set()); }
+function toggle(s, id, on) {
+  if (on) { s.add(id); desel.delete(id); } else { s.delete(id); desel.add(id); }
+}
 function persist() {
   store.set('selection', {
     guilds: Object.fromEntries(Object.entries(sel.guilds).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])),
     dms: [...sel.dms],
   });
+  store.set('deselected', [...desel]);
   store.set('names', names);
   renderSummary(); renderGuildCounts();
+}
+async function syncSaved() {
+  let s;
+  try { s = await api('/api/saved?' + outParam()); } catch { return; }
+  savedIds = new Set([...Object.values(s.guilds).flat(), ...s.dms]);
+  const member = new Set(guilds.map(g => g.id));
+  for (const [gid, ids] of Object.entries(s.guilds)) {
+    if (!member.has(gid)) continue;  // 抜けたサーバーは選ばない
+    for (const id of ids) if (!desel.has(id)) selSet(gid).add(id);
+  }
+  for (const id of s.dms) if (!desel.has(id)) sel.dms.add(id);
+  persist();
+  if (currentData) renderTree();
 }
 
 // ---- オプション
 const optIds = ['optThreads', 'optAttach', 'optHtml', 'optTxt', 'optRefresh', 'optFull', 'optOut'];
+const OPTS_VERSION = 2;  // 2: 添付ファイルを既定で取得するようにした
 function loadOpts(defaultOut) {
   const o = store.get('options', {});
+  if ((o._v || 1) < OPTS_VERSION) delete o.optAttach;
   for (const id of optIds) {
     const el = $('#' + id); if (!(id in o)) continue;
     if (el.type === 'checkbox') el.checked = o[id]; else el.value = o[id];
   }
   if (!$('#optOut').value) $('#optOut').value = defaultOut;
+  saveOpts();
 }
 function saveOpts() {
-  store.set('options', Object.fromEntries(optIds.map(id => { const el = $('#' + id); return [id, el.type === 'checkbox' ? el.checked : el.value]; })));
+  store.set('options', {_v: OPTS_VERSION, ...Object.fromEntries(optIds.map(id => { const el = $('#' + id); return [id, el.type === 'checkbox' ? el.checked : el.value]; }))});
 }
 for (const id of optIds) $('#' + id).addEventListener('change', () => {
   saveOpts();
-  if (id === 'optOut' && current) openView(current, false);
+  if (id === 'optOut') { syncSaved(); if (current) openView(current, false); }
 });
 
 // ---- サーバー一覧
@@ -759,6 +868,7 @@ function fmtSaved(s) {
   const parts = [];
   if (s.count != null) parts.push(`${s.count.toLocaleString()} 件`);
   if (s.threads) parts.push(`スレッド ${s.threads}`);
+  if (s.files_missing) parts.push(`添付未取得 ${s.files_missing.toLocaleString()}`);
   if (s.updated_at) {
     const d = new Date(s.updated_at);
     parts.push(`${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
@@ -801,10 +911,10 @@ $('#tree').addEventListener('change', e => {
   const s = selSet(current);
   const t = e.target;
   if (t.dataset.id) {
-    t.checked ? s.add(t.dataset.id) : s.delete(t.dataset.id);
+    toggle(s, t.dataset.id, t.checked);
   } else if (t.dataset.cat !== undefined) {
     const cat = visibleChannels().find(c => c.id === t.dataset.cat);
-    for (const ch of cat?.channels || []) if (ch.readable !== false) t.checked ? s.add(ch.id) : s.delete(ch.id);
+    for (const ch of cat?.channels || []) if (ch.readable !== false) toggle(s, ch.id, t.checked);
   }
   persist(); renderTree();
 });
@@ -812,13 +922,13 @@ $('#cfilter').addEventListener('input', () => currentData && renderTree());
 $('#selAll').addEventListener('click', () => {
   if (!currentData) return;
   const s = selSet(current);
-  for (const c of visibleChannels()) for (const ch of c.channels) if (ch.readable !== false) s.add(ch.id);
+  for (const c of visibleChannels()) for (const ch of c.channels) if (ch.readable !== false) toggle(s, ch.id, true);
   persist(); renderTree();
 });
 $('#selNone').addEventListener('click', () => {
   if (!currentData) return;
   const s = selSet(current);
-  for (const c of visibleChannels()) for (const ch of c.channels) s.delete(ch.id);
+  for (const c of visibleChannels()) for (const ch of c.channels) toggle(s, ch.id, false);
   persist(); renderTree();
 });
 $('#reload').addEventListener('click', async () => {
@@ -826,7 +936,8 @@ $('#reload').addEventListener('click', async () => {
   if (current) openView(current, true);
 });
 $('#clearAll').addEventListener('click', () => {
-  if (!confirm('すべてのサーバーと DM の選択を解除しますか？')) return;
+  if (!confirm('すべてのサーバーと DM の選択を解除しますか？ (保存済みのチャンネルも選択から外します)')) return;
+  for (const id of [...savedIds, ...sel.dms, ...Object.values(sel.guilds).flatMap(s => [...s])]) desel.add(id);
   sel.guilds = {}; sel.dms.clear(); persist(); if (currentData) renderTree();
 });
 
@@ -839,6 +950,7 @@ function renderSummary() {
   $('#summary').textContent = parts.length ? parts.join(' / ') + ' を選択中' : '未選択';
   $('#summary').title = gs.map(([g, s]) => `${names['g' + g] || g}: ${[...s].map(id => names[id] || id).join(', ')}`).join('\n');
   $('#start').disabled = !parts.length;
+  $('#liveBtn').disabled = !parts.length && !liveState.running;
 }
 
 // ---- 実行
@@ -863,11 +975,14 @@ async function startJob(payload) {
   try { await api('/api/jobs', payload); startPolling(true); }
   catch (e) { toast(e.message); }
 }
-$('#start').addEventListener('click', () => startJob({
-  guilds: Object.fromEntries(Object.entries(sel.guilds).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])),
-  dms: [...sel.dms],
-  options: jobOptions(),
-}));
+function selectionPayload() {
+  return {
+    guilds: Object.fromEntries(Object.entries(sel.guilds).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])),
+    dms: [...sel.dms],
+    options: jobOptions(),
+  };
+}
+$('#start').addEventListener('click', () => startJob(selectionPayload()));
 $('#updateSaved').addEventListener('click', () => startJob({saved: true, options: jobOptions()}));
 
 let polling = false;
@@ -906,9 +1021,70 @@ $('#cancel').addEventListener('click', async () => {
   $('#cancel').disabled = true; $('#jobStatus').textContent = '中止しています…';
   await api('/api/job/cancel', {});
 });
-$('#jobClose').addEventListener('click', () => {
+$('#jobClose').addEventListener('click', async () => {
   $('#job').hidden = true;
-  loadGuilds(false); if (current) openView(current, false);
+  await loadGuilds(false); syncSaved(); if (current) openView(current, false);
+});
+
+// ---- ライブ保存
+const LIVE_STATES = {idle: '待機中', connecting: '接続中…', identifying: '認証中…', resuming: 'セッション再開中…',
+  ready: '受信中', reconnecting: '再接続中…', stopped: '停止', error: 'エラー'};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function renderLive(st) {
+  liveState.running = st.running;
+  const s = st.stats || {};
+  let label, dot;
+  if (!st.running) { label = st.error ? 'エラーで停止しました' : '停止しました'; dot = st.error ? 'err' : ''; }
+  else if (st.state === 'ready' && st.catching_up) { label = '保存残しを取得中…'; dot = 'warn'; }
+  else { label = LIVE_STATES[st.state] || st.state; dot = st.state === 'ready' ? 'on' : st.state === 'error' ? 'err' : 'warn'; }
+  for (const el of [$('#liveDot'), $('#chipDot')]) el.className = 'livedot ' + dot;
+  $('#liveStatus').textContent = 'ライブ保存: ' + label;
+  $('#liveDetail').textContent = st.error || st.detail || (st.latency_ms != null && st.running ? `ping ${st.latency_ms} ms` : '');
+  $('#liveStats').textContent = `対象 ${st.targets} チャンネル + スレッド · 新規 ${s.new || 0} · 編集 ${s.edit || 0} · 削除 ${s.delete || 0} · リアクション ${s.reaction || 0} · 添付 ${s.files || 0}`;
+  $('#chipText').textContent = `ライブ保存 ${st.running ? label : '停止'} · 新規 ${s.new || 0}`;
+  $('#liveChip').hidden = !st.running && !st.error;
+  $('#liveStop').hidden = !st.running;
+  $('#liveBtn').textContent = st.running ? 'ライブ保存中…' : 'ライブ保存';
+  renderSummary();
+}
+
+async function pollLive() {
+  if (liveState.polling) return;
+  liveState.polling = true;
+  try {
+    while (true) {
+      let st;
+      try { st = await api('/api/live?since=' + liveState.since); } catch { await sleep(3000); continue; }
+      if (!st.exists) break;
+      if (st.lines.length) {
+        const log = $('#liveLog');
+        const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
+        log.textContent += st.lines.join('\n') + '\n';
+        if (log.textContent.length > 400000) log.textContent = log.textContent.slice(-300000);
+        if (atBottom) log.scrollTop = log.scrollHeight;
+      }
+      liveState.since = st.next;
+      renderLive(st);
+      if (!st.running) break;
+      await sleep(1500);
+    }
+  } finally { liveState.polling = false; }
+}
+function openLive() { $('#live').hidden = false; $('#liveLog').scrollTop = $('#liveLog').scrollHeight; }
+async function startLive() {
+  try {
+    await api('/api/live/start', selectionPayload());
+    $('#liveLog').textContent = ''; liveState.since = 0; $('#liveStop').disabled = false;
+    openLive(); pollLive();
+  } catch (e) { toast(e.message); }
+}
+$('#liveBtn').addEventListener('click', () => liveState.running ? openLive() : startLive());
+$('#liveChip').addEventListener('click', openLive);
+$('#liveClose').addEventListener('click', () => { $('#live').hidden = true; });
+$('#liveStop').addEventListener('click', async () => {
+  $('#liveStop').disabled = true; $('#liveStatus').textContent = 'ライブ保存: 停止しています…';
+  try { await api('/api/live/stop', {}); } catch (e) { toast(e.message); }
 });
 
 // ---- ログイン
@@ -938,9 +1114,11 @@ async function boot() {
   $('#meName').textContent = me.user.name; $('#meAvatar').src = me.user.avatar;
   loadOpts(me.out);
   await loadGuilds(false);
+  await syncSaved();
   const last = location.hash.slice(1) || store.get('current', null);
   if (last && (last === 'dms' || guilds.some(g => g.id === last))) openView(last, false);
   if (me.job) startPolling();
+  if (me.live) pollLive();
 }
 boot().catch(e => toast(e.message));
 </script>

@@ -5,6 +5,7 @@ import html
 import json
 import os
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,15 @@ def file_src(msg: dict[str, Any], att: dict[str, Any]) -> str:
     return msg.get("_files", {}).get(att.get("id", "")) or att.get("url", "")
 
 
+def deleted_label(msg: dict[str, Any], fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """削除されたメッセージの目印。内容は消さずに残し、いつ削除に気づいたかを添える。"""
+    when = msg.get("_deleted_at")
+    try:
+        return f"DELETED {local_time(when):{fmt}}" if when else "DELETED"
+    except ValueError:
+        return "DELETED"
+
+
 def system_text(msg: dict[str, Any]) -> str:
     t = msg.get("type")
     return display_name(msg.get("author")) + SYSTEM_TEXT.get(t, f" (システムメッセージ type {t})")
@@ -113,9 +123,13 @@ def read_json(path: Path) -> Any:
 
 
 def write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    # ダンプとライブ保存が同じファイル (index.html など) を同時に書いてもぶつからないよう一時ファイルはスレッドごと
+    tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------- txt
@@ -137,7 +151,7 @@ def text_message(msg: dict[str, Any]) -> str:
     if msg.get("edited_timestamp"):
         head += " (編集済み)"
     if msg.get("_deleted"):
-        head += " (削除済み)"
+        head += f" [{deleted_label(msg)}]"
     lines = [head]
 
     ref = msg.get("referenced_message")
@@ -408,9 +422,14 @@ def html_message(msg: dict[str, Any], ctx: Ctx, cont: bool) -> str:
     elif msg.get("type") == 19:
         out.append('<div class="reply"><i>元のメッセージは削除されました</i></div>')
 
+    deleted = ""
+    if msg.get("_deleted"):
+        deleted = (f'<span class="badge del" title="削除を検知した日時 (内容は削除前のまま残しています)">'
+                   f'{esc(deleted_label(msg, "%Y/%m/%d %H:%M"))}</span>')
+
     if system:
         out.append(f'<div class="gutter">→</div><div class="body"><span class="sys">{esc(system_text(msg))}</span>'
-                   f' <time title="{full}">{ts:%Y/%m/%d %H:%M}</time>')
+                   f' <time title="{full}">{ts:%Y/%m/%d %H:%M}</time>{" " + deleted if deleted else ""}')
         if msg.get("content"):
             out.append(f'<div class="content">{markdown(msg["content"], msg.get("mentions", []), ctx)}</div>')
         out.append("</div></div>")
@@ -419,15 +438,14 @@ def html_message(msg: dict[str, Any], ctx: Ctx, cont: bool) -> str:
     badges = ""
     if author.get("bot"):
         badges += '<span class="badge">BOT</span>'
-    if msg.get("_deleted"):
-        badges += '<span class="badge del">削除済み</span>'
+    badges += deleted
     out.append(f'<img class="avatar" src="{esc(avatar_url(author))}" alt="" loading="lazy">')
     out.append(f'<time class="side" title="{full}">{ts:%H:%M}</time>')
     out.append('<div class="body">')
     out.append(f'<div class="head"><span class="name" title="{esc(user_label(author))}">'
                f'{esc(display_name(author))}</span>{badges}<time title="{full}">{ts:%Y/%m/%d %H:%M}</time></div>')
-    if cont and msg.get("_deleted"):
-        out.append('<span class="badge del">削除済み</span>')
+    if cont and deleted:
+        out.append(deleted)
 
     content = markdown(msg.get("content") or "", msg.get("mentions", []), ctx)
     if msg.get("edited_timestamp"):

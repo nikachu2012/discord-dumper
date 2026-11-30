@@ -55,14 +55,21 @@ SKIPPABLE_STATUS = {401, 403, 404}
 FORMATS = ("html", "txt")
 
 
-# GUI などがログを受け取るためのフック
+# GUI などがログを受け取るためのフック。スレッドごとのフック (set_thread_log_hook) が優先。
 log_hook: Callable[[str], None] | None = None
+_tls = threading.local()
+
+
+def set_thread_log_hook(hook: Callable[[str], None] | None) -> None:
+    """このスレッドから出したログの送り先 (GUI のジョブとライブ保存を混ぜないため)。"""
+    _tls.hook = hook
 
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
-    if log_hook:
-        log_hook(msg)
+    hook = getattr(_tls, "hook", None) or log_hook
+    if hook:
+        hook(msg)
 
 
 class Cancelled(Exception):
@@ -86,7 +93,18 @@ class DiscordApi:
         self.auth = f"Bot {token}" if bot else token
         self.delay = delay
 
+    @property
+    def token(self) -> str:
+        """Gateway の Identify に使う生のトークン。"""
+        return self.auth.removeprefix("Bot ")
+
     def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        return self.request("GET", path, params)
+
+    def post(self, path: str, body: Any) -> Any:
+        return self.request("POST", path, body=body)
+
+    def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
         url = API_BASE + path
         if params:
             url += "?" + urllib.parse.urlencode(
@@ -97,10 +115,14 @@ class DiscordApi:
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
         }
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
         attempt = 0
         while True:
             attempt += 1
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=60) as res:
                     body = json.loads(res.read() or b"null")
@@ -138,24 +160,62 @@ class DiscordApi:
             time.sleep(float(reset_after) + 0.1)
 
 
-def download(url: str, dest: Path) -> bool:
+def download(url: str, dest: Path) -> str:
+    """"ok" / "gone" (404 など。もう取得できない) / "error" (通信エラーなど。次回また試す)。"""
     if dest.exists() and dest.stat().st_size > 0:
-        return True
+        return "ok"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".part")
+    tmp = dest.with_name(f"{dest.name}.{threading.get_ident()}.part")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    for attempt in range(1, 4):
-        try:
-            with urllib.request.urlopen(req, timeout=120) as res, open(tmp, "wb") as f:
-                while chunk := res.read(1 << 16):
-                    f.write(chunk)
-            tmp.replace(dest)
-            return True
-        except Exception as e:  # noqa: BLE001
-            log(f"  添付ファイルの取得に失敗 ({attempt}/3): {dest.name}: {e}")
+    try:
+        for attempt in range(1, 4):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as res, open(tmp, "wb") as f:
+                    while chunk := res.read(1 << 16):
+                        f.write(chunk)
+                tmp.replace(dest)
+                return "ok"
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 404, 410):
+                    log(f"  添付ファイルが見つかりません (HTTP {e.code}): {dest.name}")
+                    return "gone"
+                log(f"  添付ファイルの取得に失敗 ({attempt}/3): {dest.name}: {e}")
+            except Exception as e:  # noqa: BLE001
+                log(f"  添付ファイルの取得に失敗 ({attempt}/3): {dest.name}: {e}")
             time.sleep(attempt)
-    tmp.unlink(missing_ok=True)
-    return False
+        return "error"
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def url_fresh(url: str, margin: float = 600) -> bool:
+    """CDN の署名 (ex=) がまだ有効か。署名がない Discord CDN の URL は今は取得できない。"""
+    u = urllib.parse.urlparse(url)
+    ex = urllib.parse.parse_qs(u.query).get("ex", [""])[0]
+    if not ex:
+        return u.hostname not in ("cdn.discordapp.com", "media.discordapp.net")
+    try:
+        return int(ex, 16) > time.time() + margin
+    except ValueError:
+        return True
+
+
+def missing_files(msg: dict[str, Any]) -> list[dict[str, Any]]:
+    """まだローカルに保存していない (かつ取得不能と分かっていない) 添付ファイル。"""
+    have = msg.get("_files") or {}
+    gone = set(msg.get("_files_gone") or [])
+    return [a for a in msg.get("attachments", [])
+            if a.get("url") and a.get("id") not in have and a.get("id") not in gone]
+
+
+_channel_locks: dict[str, threading.RLock] = {}
+_channel_locks_guard = threading.Lock()
+
+
+def channel_lock(channel_id: str) -> threading.RLock:
+    """同じチャンネルの messages.jsonl をダンプとライブ保存が同時に書き換えないためのロック。"""
+    with _channel_locks_guard:
+        return _channel_locks.setdefault(channel_id, threading.RLock())
 
 
 # ----------------------------------------------------------------------- helpers
@@ -211,12 +271,12 @@ class ChannelStore:
         self.state_path = d / "state.json"
         self.state = self._load_state()
 
-    def _jsonl_size(self) -> int:
+    def jsonl_size(self) -> int:
         return self.jsonl.stat().st_size if self.jsonl.exists() else 0
 
     def _load_state(self) -> dict[str, Any]:
         state = read_json(self.state_path) or {}
-        if state.get("jsonl_size") != self._jsonl_size():
+        if state.get("jsonl_size") != self.jsonl_size():
             # 中断などで state と jsonl がずれている → jsonl から作り直す
             state = self._state_from(self.load())
         return state
@@ -231,6 +291,7 @@ class ChannelStore:
 
     def load(self) -> dict[str, dict[str, Any]]:
         msgs: dict[str, dict[str, Any]] = {}
+        self.lines_loaded = 0  # 読んだ行数 (len(msgs) との差が重複行)
         if not self.jsonl.exists():
             return msgs
         with open(self.jsonl, encoding="utf-8") as f:
@@ -240,6 +301,7 @@ class ChannelStore:
                 except ValueError:
                     continue  # 中断で壊れた行は無視
                 msgs[msg["id"]] = msg
+                self.lines_loaded += 1
         return msgs
 
     @staticmethod
@@ -259,7 +321,8 @@ class ChannelStore:
             "count": sum(1 for m in msgs.values() if not m.get("_deleted")),
             "deleted": sum(1 for m in msgs.values() if m.get("_deleted")),
             "thread_ids": sorted({m["thread"]["id"] for m in msgs.values() if m.get("thread")}),
-            "jsonl_size": self._jsonl_size(),
+            "files_missing": sum(len(missing_files(m)) for m in msgs.values()),
+            "jsonl_size": self.jsonl_size(),
         }
 
     def save_state(self, msgs: dict[str, dict[str, Any]]) -> None:
@@ -276,7 +339,7 @@ class Dumper:
         api: DiscordApi | None,
         out: Path,
         *,
-        attachments: bool = False,
+        attachments: bool = True,
         after: int = 0,
         before: int | None = None,
         refresh_from: int | None = None,
@@ -294,6 +357,9 @@ class Dumper:
         self.threads = threads
         self.formats = formats
         self.stop = stop
+        # チャンネルの取得前後に呼ばれる ("start" / "done" / "skip", channel)。ライブ保存が使う
+        self.channel_hook: Callable[[str, dict[str, Any]], None] | None = None
+        self.files_downloaded = 0
         self._guild_cache: dict[str, dict[str, Any]] = {}
         self._channel_cache: dict[str, dict[str, Any]] = {}
 
@@ -373,6 +439,10 @@ class Dumper:
     def dump_channel(self, ch: dict[str, Any]) -> set[str]:
         """1 チャンネル分を差分取得し、メッセージから見つかったスレッド ID を返す。"""
         d = self.write_channel_meta(ch)
+        with channel_lock(ch["id"]):
+            return self._dump_channel(d, ch)
+
+    def _dump_channel(self, d: Path, ch: dict[str, Any]) -> set[str]:
         store = ChannelStore(d)
         last = store.last_id
 
@@ -381,12 +451,34 @@ class Dumper:
             start = max(self.after, min(last, self.refresh_from))
 
         latest = int(ch.get("last_message_id") or 0)
-        if last and start >= last and latest and latest <= last:
+        up_to_date = bool(last and start >= last and latest and latest <= last)
+        # 添付ファイルを落としていない保存済みメッセージがある (古い state.json では不明なので一度調べる)
+        backfill = self.attachments and store.jsonl.exists() and store.state.get("files_missing") != 0
+        if up_to_date and not backfill:
             log("  更新なし")
             if self._outputs_missing(d):
                 self.render_channel(d, ch, store.sorted(store.load()))
             return store.thread_ids
 
+        new = updated = deleted = 0
+        if not up_to_date:
+            new, updated, deleted = self._fetch_messages(d, ch, store, start, last)
+        msgs = store.load()
+        files = self._backfill_attachments(d, store, msgs) if backfill else 0
+        if updated or deleted or files:
+            store.compact(msgs)
+        store.save_state(msgs)
+        if not up_to_date or files or self._outputs_missing(d):
+            self.render_channel(d, ch, store.sorted(msgs))
+        if up_to_date:
+            log("  更新なし")
+        else:
+            log(f"  新規 {new} / 更新 {updated} / 削除 {deleted} → {d}")
+        return store.thread_ids
+
+    def _fetch_messages(
+        self, d: Path, ch: dict[str, Any], store: ChannelStore, start: int, last: int
+    ) -> tuple[int, int, int]:
         # 取り直し範囲と保存済みデータが重なる場合だけ既存データを読む
         existing = store.load() if start < last else {}
         seen: set[str] = set()
@@ -419,20 +511,15 @@ class Dumper:
                 ):
                     f.write(json.dumps(old | {"_deleted": True, "_deleted_at": now_iso()}, ensure_ascii=False) + "\n")
                     deleted += 1
-
-        msgs = store.load()
-        if updated or deleted:
-            store.compact(msgs)
-        store.save_state(msgs)
-        self.render_channel(d, ch, store.sorted(msgs))
-        log(f"  新規 {new} / 更新 {updated} / 削除 {deleted} → {d}")
-        return store.thread_ids
+        return new, updated, deleted
 
     @staticmethod
     def _carry_over(old: dict[str, Any], msg: dict[str, Any]) -> None:
         """保存済みの版からツール独自の情報 (ローカルファイル・編集履歴) を引き継ぐ。"""
         if old.get("_files"):
             msg["_files"] = dict(old["_files"])
+        if old.get("_files_gone"):
+            msg["_files_gone"] = list(old["_files_gone"])
         edits = list(old.get("_edits", []))
         if (old.get("content") or "") != (msg.get("content") or ""):
             edits.append({
@@ -442,21 +529,89 @@ class Dumper:
         if edits:
             msg["_edits"] = edits
 
-    def _save_attachments(self, d: Path, msg: dict[str, Any]) -> bool:
-        """未取得の添付ファイルをダウンロードし、1 つでも増えたら True。"""
-        files = msg.setdefault("_files", {})
-        added = False
-        for att in msg.get("attachments", []):
-            if att["id"] in files:
-                continue
+    def _save_attachments(self, d: Path, msg: dict[str, Any], refreshed: dict[str, str] | None = None) -> int:
+        """未取得の添付ファイルをダウンロードし、状態が変わった (保存した / 取得不能と分かった) 数を返す。
+
+        refreshed は CDN の URL のパス → 署名し直した URL。署名が切れた URL は取得を試みない。
+        """
+        files = dict(msg.get("_files") or {})
+        gone = list(msg.get("_files_gone") or [])
+        changed = 0
+        for att in missing_files(msg):
+            url = att["url"]
+            if not url_fresh(url):
+                if refreshed is None:
+                    continue  # 署名が切れていて取得できない。保存残しとして次回に回す
+                url = refreshed.get(urllib.parse.urlparse(url).path, "")
+                if not url:  # 再署名に応じてもらえなかった = 削除済み
+                    gone.append(att["id"])
+                    changed += 1
+                    continue
             name = f"{msg['id']}_{att['id']}_{safe_name(att.get('filename', 'file'), 100)}"
             dest = d / "attachments" / name
-            if download(att["url"], dest):
+            result = download(url, dest)
+            if result == "ok":
                 files[att["id"]] = dest.relative_to(d).as_posix()
-                added = True
-        if not files:
-            del msg["_files"]
-        return added
+                self.files_downloaded += 1
+                changed += 1
+            elif result == "gone":
+                gone.append(att["id"])
+                changed += 1
+        for key, value in (("_files", files), ("_files_gone", gone)):
+            if value:
+                msg[key] = value
+            else:
+                msg.pop(key, None)
+        return changed
+
+    def refresh_urls(self, urls: list[str]) -> dict[str, str] | None:
+        """期限切れの添付ファイル URL を署名し直す。戻り値は URL のパス → 新しい URL (失敗なら None)。"""
+        out: dict[str, str] = {}
+        for i in range(0, len(urls), 50):
+            self.check_stop()
+            try:
+                data = self.api.post("/attachments/refresh-urls", {"attachment_urls": urls[i:i + 50]})
+            except ApiError as e:
+                log(f"  添付ファイルの URL を更新できませんでした: {e}")
+                return None
+            for item in (data or {}).get("refreshed_urls", []):
+                if item.get("original") and item.get("refreshed"):
+                    out[urllib.parse.urlparse(item["original"]).path] = item["refreshed"]
+        return out
+
+    def _backfill_attachments(self, d: Path, store: ChannelStore, msgs: dict[str, dict[str, Any]]) -> int:
+        """保存済みメッセージの添付ファイルのうち、まだ落としていないもの (保存残し) を取得する。"""
+        todo = [m for m in store.sorted(msgs) if missing_files(m)]
+        if not todo:
+            return 0
+        total = sum(len(missing_files(m)) for m in todo)
+        log(f"  保存残しの添付ファイル {total} 件を取得します")
+        changed = done = 0
+        next_log = 100
+        before = self.files_downloaded
+        with open(store.jsonl, "a", encoding="utf-8") as f:
+            # 署名し直した URL は 1 日ほどで切れるので、少しずつ署名し直しながら落とす
+            for i in range(0, len(todo), 25):
+                chunk = todo[i:i + 25]
+                stale = [a["url"] for m in chunk for a in missing_files(m) if not url_fresh(a["url"])]
+                refreshed = self.refresh_urls(stale) if stale else {}
+                if refreshed is None:
+                    break  # API が使えない。次回また試す
+                for m in chunk:
+                    self.check_stop()
+                    n = len(missing_files(m))
+                    if self._save_attachments(d, m, refreshed):
+                        f.write(json.dumps(m, ensure_ascii=False) + "\n")
+                        f.flush()
+                        changed += 1
+                    done += n
+                if done >= next_log:
+                    log(f"  … 添付ファイル {done}/{total}")
+                    next_log += 100
+        saved = self.files_downloaded - before
+        left = sum(len(missing_files(m)) for m in msgs.values())
+        log(f"  添付ファイル: 保存 {saved} 件" + (f" / 未取得 {left} 件 (次回また試します)" if left else ""))
+        return changed
 
     # ---- output
 
@@ -481,18 +636,26 @@ class Dumper:
             render.render_index(self.out)
             log(f"一覧: {self.out / 'index.html'}")
 
+    def _hook(self, phase: str, ch: dict[str, Any]) -> None:
+        if self.channel_hook:
+            self.channel_hook(phase, ch)
+
     def try_dump_channel(self, ch: dict[str, Any]) -> set[str]:
         self.check_stop()
         label = ch.get("name") or dm_label(ch)
         log(f"# {label} ({ch['id']})")
+        self._hook("start", ch)
         try:
-            return self.dump_channel(ch)
+            found = self.dump_channel(ch)
         except ApiError as e:
             if e.status in SKIPPABLE_STATUS:
                 log(f"  スキップ: {e}")
                 self._remove_if_empty(ch)
+                self._hook("skip", ch)
                 return set()
             raise
+        self._hook("done", ch)
+        return found
 
     def _remove_if_empty(self, ch: dict[str, Any]) -> None:
         """読めなかったチャンネルの空ディレクトリを残さない。"""
@@ -749,16 +912,20 @@ def parse_formats(value: str) -> set[str]:
     return formats
 
 
-def cmd_dump(api: DiscordApi, args: argparse.Namespace) -> None:
-    refresh_from = None
+def refresh_from_args(args: argparse.Namespace) -> int | None:
     if args.full:
-        refresh_from = 0
-    elif args.refresh_days:
-        refresh_from = date_to_snowflake(datetime.now().astimezone() - timedelta(days=args.refresh_days))
+        return 0
+    if args.refresh_days:
+        return date_to_snowflake(datetime.now().astimezone() - timedelta(days=args.refresh_days))
+    return None
+
+
+def cmd_dump(api: DiscordApi, args: argparse.Namespace) -> None:
+    refresh_from = refresh_from_args(args)
     dumper = Dumper(
         api,
         Path(args.out),
-        attachments=args.attachments,
+        attachments=not args.no_attachments,
         after=date_to_snowflake(args.after) if args.after else 0,
         before=date_to_snowflake(args.before) if args.before else None,
         refresh_from=refresh_from,
@@ -784,6 +951,32 @@ def cmd_dump(api: DiscordApi, args: argparse.Namespace) -> None:
     finally:
         dumper.render_index()
     log("完了")
+
+
+def cmd_live(api: DiscordApi, args: argparse.Namespace) -> None:
+    import live
+
+    rec = live.LiveRecorder(
+        api,
+        Path(args.out),
+        attachments=not args.no_attachments,
+        threads=not args.no_threads,
+        formats=args.format,
+        refresh_from=refresh_from_args(args),
+    )
+    try:
+        rec.start()
+    except ValueError as e:
+        log(f"エラー: {e}")
+        sys.exit(1)
+    try:
+        rec.wait()
+    except KeyboardInterrupt:
+        log("\n停止しています… (書きかけの分を保存します)")
+        rec.stop()
+    if rec.error:
+        log(f"エラー: {rec.error}")
+        sys.exit(1)
 
 
 def cmd_render(_: None, args: argparse.Namespace) -> None:
@@ -815,19 +1008,29 @@ def main() -> None:
     out_opts.add_argument("--format", type=parse_formats, default=set(FORMATS),
                           help="出力形式 html,txt (既定は両方)")
 
-    dp = sub.add_parser("dump", parents=[out_opts], help="メッセージをダンプ (2 回目以降は差分取得)")
+    fetch_opts = argparse.ArgumentParser(add_help=False)
+    fetch_opts.add_argument("--no-attachments", action="store_true",
+                            help="添付ファイルをダウンロードしない (既定では保存残しも含めてダウンロード)")
+    fetch_opts.add_argument("--attachments", action="store_true", help=argparse.SUPPRESS)  # 旧オプション (既定で有効)
+    fetch_opts.add_argument("--no-threads", action="store_true", help="スレッドを取得しない")
+    fetch_opts.add_argument("--refresh-days", type=float, default=0, metavar="N",
+                            help="直近 N 日分を取り直して編集・削除・リアクションの変化を反映")
+    fetch_opts.add_argument("--full", action="store_true", help="全期間を取り直して編集・削除を反映")
+
+    dp = sub.add_parser("dump", parents=[out_opts, fetch_opts], help="メッセージをダンプ (2 回目以降は差分取得)")
     dp.add_argument("target", choices=["guild", "channel", "dms", "all", "saved"],
                     help="saved = 保存済みのチャンネル / スレッド / DM だけを更新")
     dp.add_argument("ids", nargs="*", help="guild / channel の ID")
     dp.add_argument("--only", nargs="+", metavar="CHANNEL_ID", help="guild / dms で対象チャンネルを限定")
-    dp.add_argument("--attachments", action="store_true", help="添付ファイルもダウンロード")
-    dp.add_argument("--no-threads", action="store_true", help="スレッドを取得しない")
     dp.add_argument("--after", help="この日時以降のみ (例 2025-01-01 / 2025-01-01T09:00+09:00)")
     dp.add_argument("--before", help="この日時より前のみ")
-    dp.add_argument("--refresh-days", type=float, default=0, metavar="N",
-                    help="直近 N 日分を取り直して編集・削除・リアクションの変化を反映")
-    dp.add_argument("--full", action="store_true", help="全期間を取り直して編集・削除を反映")
     dp.set_defaults(func=cmd_dump)
+
+    lp = sub.add_parser(
+        "live", parents=[out_opts, fetch_opts],
+        help="保存済みのチャンネル / スレッド / DM を Gateway (WebSocket) でリアルタイムに保存し続ける",
+    )
+    lp.set_defaults(func=cmd_live)
 
     rp = sub.add_parser("render", parents=[out_opts], help="保存済みデータから HTML / txt を再生成 (API 不要)")
     rp.set_defaults(func=cmd_render)
